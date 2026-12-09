@@ -23,7 +23,7 @@ from tomato._graph_utils import (
 )
 
 
-DEFAULT_NOISE_THRESHOLD = 0.9
+DEFAULT_NOISE_THRESHOLD = 0.5
 
 
 class ToMAToCore:
@@ -67,7 +67,7 @@ class ToMAToCore:
         are labeled -1 (noise).
     noise_threshold : float
         Assignment probability below which points are labeled as noise.
-        Only meaningful when filter_noise is True. Default 0.9.
+        Only meaningful when filter_noise is True. Default 0.5.
     ascending : bool
         If True, cluster ascending modes; if False, descending modes.
     use_edge_gradients : bool
@@ -537,41 +537,33 @@ class ToMAToCore:
     def assignment_probabilities(self, labels=None):
         if labels is None:
             labels = self._full_labels
-
         labels = np.asarray(labels)
-        sign = 1.0 if self.ascending else -1.0
-        g = sign * np.asarray(self.graph_persistence_.f, dtype=np.float64)
+        f = np.asarray(self.graph_persistence_.f, dtype=np.float64)
 
         valid = labels >= 0
         p = np.zeros(labels.shape, dtype=np.float32)
-
         if not np.any(valid):
             return p
 
         lab = labels[valid].astype(np.int64, copy=False)
-        x = g[valid]
-        n_labels = int(lab.max()) + 1
+        n = int(lab.max()) + 1
+        x = f[valid]
 
-        counts = np.bincount(lab, minlength=n_labels)
-        means = np.bincount(lab, weights=x, minlength=n_labels) / np.maximum(counts, 1)
+        if self.ascending:
+            u = np.maximum(x, 0.0)
+        else:
+            eps = 1e-12
+            u = 1.0 / np.maximum(x, eps)
 
-        deviations = np.abs(x - means[lab])
-        scales = np.bincount(lab, weights=deviations, minlength=n_labels) / np.maximum(
-            counts, 1
-        )
+        counts = np.maximum(np.bincount(lab, minlength=n), 1)
+        ref = np.bincount(lab, weights=u, minlength=n) / counts
 
-        deficit = np.maximum(means[lab] - x, 0.0)
+        r = ref[lab]
+        probs = np.ones_like(u)
+        np.divide(u, r, out=probs, where=r > 0)
 
-        scale = scales[lab]
-        probs = np.ones_like(deficit)
-        np.divide(
-            scale,
-            scale + deficit,
-            out=probs,
-            where=(scale + deficit) > 0,
-        )
-
-        p[valid] = probs.astype(np.float32)
+        p[valid] = np.minimum(probs, 1.0).astype(np.float32)
+        
         return p
 
     def full_assignment_probabilities(

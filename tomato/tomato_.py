@@ -36,7 +36,7 @@ class ToMATo(ToMAToCore):
         are labeled -1 (noise).
     noise_threshold : float
         Assignment probability below which points are labeled as noise.
-        Only meaningful when filter_noise is True. Default 0.9.
+        Only meaningful when filter_noise is True. Default 0.5.
     metric : str
         Distance metric for kNN graph construction.
     use_approximate_knn : bool
@@ -70,7 +70,7 @@ class ToMATo(ToMAToCore):
         max_clusters: Optional[int] = None,
         use_stability: bool = False,
         filter_noise: bool = False,
-        noise_threshold: float = 0.9,
+        noise_threshold: float = 0.5,
         metric: str = "euclidean",
         use_approximate_knn: bool = False,
         precomputed_graph: Optional[csr_matrix] = None,

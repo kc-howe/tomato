@@ -105,7 +105,7 @@ labels = clf.get_labels(persistence_threshold=0.2, filter_noise=True)
 
 ### Noise-aware labeling
 
-ToMATo computes a pointwise assignment probability for each point's assigned cluster. With `filter_noise=True`, points whose assignment probability falls below `noise_threshold` (default `0.9`) are classified as noise and receive the label `-1`. The labeling can be re-filtered after fitting with `get_labels`, which does not modify `labels_`.
+ToMATo computes a pointwise assignment probability for each point's assigned cluster. With `filter_noise=True`, points whose assignment probability falls below `noise_threshold` (default `0.5`) are classified as noise and receive the label `-1`. The labeling can be re-filtered after fitting with `get_labels`, which does not modify `labels_`.
 
 ```python
 # Run with noise filtering enabled

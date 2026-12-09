@@ -166,7 +166,7 @@ class GeoToMATo(ToMAToCore):
         are labeled -1 (noise).
     noise_threshold : float
         Assignment probability below which points are labeled as noise.
-        Only meaningful when filter_noise is True. Default 0.9.
+        Only meaningful when filter_noise is True. Default 0.5.
     drop_duplicates : bool
         Remove duplicate attribute rows before fitting. Not supported
         together with sample_weight (duplicate rows may carry different
@@ -190,7 +190,7 @@ class GeoToMATo(ToMAToCore):
         min_clusters: Optional[int] = None,
         max_clusters: Optional[int] = None,
         filter_noise: bool = False,
-        noise_threshold: float = 0.9,
+        noise_threshold: float = 0.5,
         drop_duplicates: bool = False,
         verbose: bool = False,
         n_jobs: int = -1,
