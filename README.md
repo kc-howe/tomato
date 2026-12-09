@@ -43,9 +43,9 @@ labels = clf.fit_predict(X)
 
 ToMATo chooses the most topologically persistent clusters in a neighborhood graph with respect to a vertex function, typically a smooth density estimate. Its clusters therefore correspond to persistent modes of that function, rather than to components of an arbitrary distance or density threshold.
 
-Intuitively, each cluster is a peak of the vertex function. A peak's *persistence* is how far it rises above the level where it merges into a taller peak, so low-persistence peaks are treated as noise in the function rather than as real clusters. For readers unfamiliar with topological persistence, [this blog post](https://christian.bock.ml/posts/persistent_homology/) by Christian Bock provides a concise introduction.
+Intuitively, each cluster is a peak of the vertex function. A peak's *persistence* is how far it rises above the level where it merges into a taller peak, so low-persistence peaks are treated as noise in the function rather than as real clusters. For readers unfamiliar with topological persistence, [this blog post]([https://christian.bock.ml/posts/persistent_homology/](https://medium.com/data-science/persistent-homology-with-examples-1974d4b9c3d0)) by Gary Koplik provides a visual introduction to persistent homology for both point clouds and functions.
 
-ToMATo was originally introduced as an algorithm for finding clusters in any graph equipped with any vertex function. This repository preserves that generic form via the `ToMAToCore` class, which takes a graph and vertex function directly. For general-purpose clustering of point cloud data, `ToMATo` fixes the choice of graph and vertex function, using the RMS distance estimator of *distance to a measure* (Chazal et al., 2011) on a KNN graph, as used in the original paper. This addresses the needs of the most common spatial clustering use cases; however, the underlying algorithm is a highly extensible, general framework for graph clustering, with applications extending to network analysis, geographic regionalization, and other graph-based modeling tasks.
+ToMATo was originally introduced as a topological data analysis (TDA) tool for finding clusters in any graph equipped with any vertex function. This repository preserves that generic form via the `ToMAToCore` class, which takes a graph and vertex function directly. For general-purpose clustering of point cloud data, `ToMATo` fixes the choice of graph and vertex function, using the RMS distance estimator of *distance to a measure* (Chazal et al., 2011) on a KNN graph, as used in the original paper. This addresses the needs of the most common spatial clustering use cases; however, the underlying algorithm is a highly extensible, general framework for graph clustering, with applications extending to network analysis, geographic regionalization, and other graph-based modeling tasks.
 
 The theory behind ToMATo provides a concise framework for a number of features valuable to a clustering tool:
 - Fast, hierarchical, density-based clustering
@@ -230,4 +230,4 @@ ToMATo was introduced in 2011 by Chazal, et al.:
 
 ## License
 
-ToMATo is released under the MIT License. See `LICENSE` for the full license text.
+This implementation of ToMATo is released under the MIT License. See `LICENSE` for the full license text.
