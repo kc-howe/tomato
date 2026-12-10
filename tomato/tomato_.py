@@ -198,7 +198,6 @@ class ToMATo(ToMAToCore):
             )
 
         self.knn_graph_ = graph
-        self._compute_dtm(graph)
 
         if self.verbose:
             print(
@@ -231,6 +230,7 @@ class ToMATo(ToMAToCore):
                 print(f"[ToMATo] Graph connectivity enforced: " f"{graph.nnz} edges")
 
         self.graph_ = graph
+        self._compute_dtm(graph)
 
         super().fit(
             graph,
