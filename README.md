@@ -187,7 +187,7 @@ from tomato.visualization import ToMAToVisualization
 
 # Assuming `clf` has already been fit on `X`
 viz = ToMAToVisualization(clf)
-viz.plot_labels(X)
+viz.plot_labels()
 viz.plot_persistence_diagram()
 ```
 
