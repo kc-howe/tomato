@@ -22,6 +22,9 @@ CLUSTER_SELECTION_METHODS = (
     "n_clusters",
 )
 
+# Methods that rank modes by log-ratio persistence
+LOG_RATIO_METHODS = ("profile_likelihood", "max_jump")
+
 
 @dataclass(frozen=True)
 class ThresholdResult:
@@ -58,6 +61,22 @@ def log_ratio_persistences(diagram) -> np.ndarray:
     out = np.full(diagram.shape[0], np.nan)
     out[finite] = np.abs(np.log(death[finite]) - np.log(birth[finite]))
     return out
+
+
+def _supports_log_ratio(diagram) -> bool:
+    """
+    Whether all finite births and deaths are strictly positive. Warns if not.
+    """
+    diagram = np.asarray(diagram, dtype=float)
+    if np.all(diagram[np.isfinite(diagram)] > 0):
+        return True
+    warnings.warn(
+        "Log-ratio persistence needs strictly positive function values. Using the "
+        "largest raw persistence jump ('raw_max_jump') instead. Rescale the "
+        "function to be positive to avoid this (for a log-density, pass the "
+        "density)."
+    )
+    return False
 
 
 def _finite_pairs(persistences, diagram):
@@ -276,8 +295,12 @@ def threshold_by_profile_likelihood(
     """
     Two-regime split of the sorted log-ratio persistences chosen by profile
     likelihood, accepted only if the Monte Carlo gap p-value is <= alpha.
-    Otherwise falls back to the largest raw persistence jump.
+    Otherwise falls back to the largest raw persistence jump, as it does (with a
+    warning) if the diagram is not strictly positive.
     """
+    if not _supports_log_ratio(diagram):
+        return threshold_by_raw_max_jump(persistences)
+
     p, r = _finite_pairs(persistences, diagram)
 
     if len(r) < 3:
@@ -302,8 +325,12 @@ def threshold_by_max_jump(persistences, diagram) -> ThresholdResult:
     statistic at every candidate split of the sorted log-ratio persistences
     and cut at the maximum. Unlike the profile-likelihood method this always
     returns a split (no significance test). Falls back to the largest raw
-    persistence jump only if no gap is testable.
+    persistence jump only if no gap is testable or (with a warning) if the
+    diagram is not strictly positive.
     """
+    if not _supports_log_ratio(diagram):
+        return threshold_by_raw_max_jump(persistences)
+
     p, r = _finite_pairs(persistences, diagram)
 
     if len(r) < 3:
@@ -453,16 +480,15 @@ def resolve_cluster_selection_method(
     method: Optional[str],
     n_clusters: Optional[int] = None,
     persistence_threshold: Optional[float] = None,
-    sig: Optional[float] = None,
 ) -> str:
     """
     Return the cluster selection method to use.
 
     An explicit method is returned as given, with no inference and no check of
     the other parameters. If method is None it is inferred from whichever of
-    n_clusters, persistence_threshold and sig is set, in that order of
-    precedence, and is "profile_likelihood" if none is. A warning naming the
-    method used and the parameters ignored is raised if more than one is set.
+    n_clusters and persistence_threshold is set, in that order of precedence,
+    and is "profile_likelihood" if none is. A warning naming the method used and
+    the parameters ignored is raised if more than one is set.
     """
     if method is not None:
         return validate_cluster_selection_method(method)

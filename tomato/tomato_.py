@@ -60,6 +60,11 @@ class ToMATo(ToMAToCore):
         Print debugging statements.
     """
 
+    _LOST_MERGES_HINT = (
+        "This happens when a point has at least n_neighbors exact duplicates. "
+        "Set drop_duplicates=True, or increase n_neighbors."
+    )
+
     def __init__(
         self,
         n_neighbors: int = 25,
@@ -82,7 +87,6 @@ class ToMATo(ToMAToCore):
     ) -> None:
         super().__init__(
             cluster_selection_method=cluster_selection_method,
-            sig=None,
             persistence_threshold=persistence_threshold,
             filter_noise=filter_noise,
             noise_threshold=noise_threshold,

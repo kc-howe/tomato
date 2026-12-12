@@ -7,7 +7,6 @@ from scipy.sparse import csr_matrix
 
 from tomato.core_ import ToMAToCore
 from tomato._graph_utils import hop_ball
-from tomato._numpy_utils import ordered_unique
 
 
 @njit(parallel=True, cache=True)
@@ -167,15 +166,16 @@ class GeoToMATo(ToMAToCore):
     noise_threshold : float
         Assignment probability below which points are labeled as noise.
         Only meaningful when filter_noise is True. Default 0.5.
-    drop_duplicates : bool
-        Remove duplicate attribute rows before fitting. Not supported
-        together with sample_weight (duplicate rows may carry different
-        weights that would need explicit aggregation).
     n_jobs : int
         Number of parallel workers to use. -1 uses all available workers.
     verbose : bool
         Print debugging statements.
     """
+
+    _LOST_MERGES_HINT = (
+        "This happens when neighboring vertices have identical attributes "
+        "throughout their neighborhoods. Add a small amount of noise to X."
+    )
 
     def __init__(
         self,
@@ -191,12 +191,10 @@ class GeoToMATo(ToMAToCore):
         max_clusters: Optional[int] = None,
         filter_noise: bool = False,
         noise_threshold: float = 0.5,
-        drop_duplicates: bool = False,
         verbose: bool = False,
         n_jobs: int = -1,
     ) -> None:
         super().__init__(
-            sig=None,
             persistence_threshold=persistence_threshold,
             cluster_selection_method=cluster_selection_method,
             filter_noise=filter_noise,
@@ -218,8 +216,6 @@ class GeoToMATo(ToMAToCore):
         self.min_neighbors = min_neighbors
         self.include_self = include_self
         self.sample_weight = sample_weight
-
-        self.drop_duplicates = drop_duplicates
 
     @staticmethod
     def _validate_graph(
@@ -286,14 +282,6 @@ class GeoToMATo(ToMAToCore):
         """
         self._raw_data = X
 
-        if self.sample_weight is not None and self.drop_duplicates:
-            raise ValueError(
-                "drop_duplicates=True is not supported together with " "sample_weight."
-            )
-
-        if self.drop_duplicates:
-            X, self.duplicate_index_, self._duplicate_inverse = ordered_unique(X)
-
         n_samples = X.shape[0]
 
         graph = self._validate_graph(graph, n_samples)
@@ -308,12 +296,6 @@ class GeoToMATo(ToMAToCore):
             graph,
             self.vertex_function_,
         )
-
-        if self.drop_duplicates:
-            self.labels_ = self.labels_[self._duplicate_inverse]
-            self.probabilities_ = self.probabilities_[self._duplicate_inverse]
-            self.dtm_ = self.dtm_[self._duplicate_inverse]
-            self.vertex_function_ = self.vertex_function_[self._duplicate_inverse]
 
         return self
 
