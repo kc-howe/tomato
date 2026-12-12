@@ -56,14 +56,29 @@ class ToMAToVisualization:
     """
     Plotting helpers for a fitted ToMATo model.
 
-    Points are drawn at their data coordinates if the model was fit on 2D data,
-    and otherwise (including ToMAToCore, which is fit on a graph alone) at a
-    spectral embedding of the graph.
+    Parameters
+    ----------
+    clf : ToMAToCore
+        A fitted model.
+    X : array-like of shape (n_samples, 2) or None
+        Coordinates at which to draw the points, one row per row of the data the
+        model was fit on, such as a UMAP or PCA layout, or the locations of the
+        regions for GeoToMATo. If None, the data itself is used if it is 2D, and
+        otherwise (including ToMAToCore, which is fit on a graph alone) a
+        spectral embedding of the graph, which is slow for large datasets.
     """
 
-    def __init__(self, clf: ToMAToCore) -> None:
+    def __init__(self, clf: ToMAToCore, X: Optional[np.ndarray] = None) -> None:
         self.clf = clf
-        self.X = getattr(clf, "_raw_data", None)
+        if X is None:
+            self.X = getattr(clf, "_raw_data", None)
+        else:
+            self.X = np.asarray(X)
+            n_samples = clf.labels_.shape[0]
+            if self.X.shape != (n_samples, 2):
+                raise ValueError(
+                    f"X must have shape ({n_samples}, 2), got {self.X.shape}."
+                )
 
         duplicate_index = getattr(clf, "duplicate_index_", None)
         if duplicate_index is not None:
@@ -177,6 +192,151 @@ class ToMAToVisualization:
         else:
             ax.set_xlabel("birth")
             ax.set_ylabel("death")
+
+        return fig
+
+    def plot_barcode(
+        self,
+        threshold: Optional[float] = None,
+        linewidth: float = 3.0,
+        ax=None,
+    ) -> Optional[plt.Figure]:
+        """
+        Plot the persistence barcode for the fitted model.
+
+        Each bar spans the function values between the birth and death of a
+        mode, so its length is the persistence of the mode. Bars are sorted with
+        the most persistent on top. Modes that never merge have no death; their
+        bars extend to the end of the function's range and are tipped with an
+        arrow.
+
+        Parameters
+        ----------
+        threshold : float or None
+            Persistence threshold used to highlight persistent modes. If None,
+            uses `clf.threshold_` computed during `fit()`.
+        linewidth : float
+            Width of the bars.
+        ax : matplotlib.axes.Axes or None
+            Axes to plot on. If None, creates a new figure and axes.
+
+        Returns
+        -------
+        matplotlib.figure.Figure or None
+            The created figure, or None when `ax` was supplied.
+        """
+        if threshold is None:
+            threshold = self.clf.threshold_
+
+        gp = self.clf.graph_persistence_
+        never_merges = np.array([cp not in gp.death for cp in gp.critical_points])
+
+        # Most persistent last, so that it is drawn on top
+        order = np.argsort(gp.persistences_, kind="stable")
+        never_merges = never_merges[order]
+        persistent = (gp.persistences_[order] >= threshold) | never_merges
+        bars = gp.diagram_[order]
+        y = np.arange(order.shape[0])
+
+        fig = None
+        if ax is None:
+            fig, ax = plt.subplots(1)
+
+        colors = np.where(persistent, "C1", "C0")
+        segments = np.stack(
+            [np.column_stack([bars[:, 0], y]), np.column_stack([bars[:, 1], y])],
+            axis=1,
+        )
+        ax.add_collection(
+            LineCollection(segments, colors=colors.tolist(), linewidths=linewidth)
+        )
+        # Ascending modes die at the low end of their bar, descending at the high
+        ax.scatter(
+            bars[never_merges, 0 if gp.ascending else 1],
+            y[never_merges],
+            color="C1",
+            marker="<" if gp.ascending else ">",
+            s=(3 * linewidth) ** 2,
+            zorder=2,
+        )
+        ax.autoscale_view()
+
+        ax.set_yticks([])
+        ax.set_xlabel(
+            "Function Value (Weighted by Cluster Size)"
+            if gp.use_stability
+            else "Function Value"
+        )
+        ax.set_ylabel("Modes")
+
+        return fig
+
+    def plot_vertex_function(
+        self,
+        show_critical_points=False,
+        cmap="viridis",
+        alpha=1.0,
+        size=None,
+        colorbar=True,
+        ax=None,
+    ) -> Optional[plt.Figure]:
+        """
+        Plot the points colored by the vertex function the model clustered on.
+
+        For ToMATo and GeoToMATo this is the distance to measure, which is low
+        where the data is dense.
+
+        Parameters
+        ----------
+        show_critical_points : bool, default=False
+            Whether to mark the mode of each cluster with a star.
+        cmap : str or matplotlib.colors.Colormap
+            Colormap for the function values.
+        alpha : float
+            Opacity of the points.
+        size : float or None
+            Marker size of the points. Default 20.
+        colorbar : bool, default=True
+            Whether to add a colorbar.
+        ax : matplotlib.axes.Axes or None
+            Axes to plot on. If None, creates a new figure and axes.
+
+        Returns
+        -------
+        matplotlib.figure.Figure or None
+            The created figure, or None when `ax` was supplied.
+        """
+        size = 20 if size is None else size
+        X = self._get_data_2d()
+
+        fig = None
+        if ax is None:
+            fig, ax = plt.subplots(1)
+
+        points = ax.scatter(
+            X[:, 0],
+            X[:, 1],
+            c=self.clf.graph_persistence_.f,
+            cmap=cmap,
+            alpha=alpha,
+            s=size,
+        )
+        if colorbar:
+            ax.figure.colorbar(points, ax=ax, label="Function Value")
+
+        if show_critical_points:
+            modes = list(self.clf.modes_.values())
+            ax.scatter(
+                X[modes, 0],
+                X[modes, 1],
+                c="white",
+                marker="*",
+                s=10 * size,
+                edgecolors="#222222",
+                zorder=3,
+            )
+
+        ax.set_axis_off()
 
         return fig
 
