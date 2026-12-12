@@ -186,10 +186,33 @@ class ToMAToVisualization:
             ax.scatter(diagram[:, 0], diagram[:, 1], color="C0")
             ax.plot(x, x, linestyle="--", color="k")
 
+        line_style = {"color": "grey", "linestyle": "--", "linewidth": 1.5, "zorder": 0}
         if self.clf.ascending:
+            infinity = diagram[:, 0].min()
+            ax.axvline(infinity, **line_style)
+            ax.annotate(
+                "-\u221e",
+                xy=(infinity, 1),
+                xycoords=ax.get_xaxis_transform(),
+                xytext=(0, 4),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+            )
             ax.set_xlabel("death")
             ax.set_ylabel("birth")
         else:
+            infinity = diagram[:, 1].max()
+            ax.axhline(infinity, **line_style)
+            ax.annotate(
+                "\u221e",
+                xy=(1, infinity),
+                xycoords=ax.get_yaxis_transform(),
+                xytext=(4, 0),
+                textcoords="offset points",
+                ha="left",
+                va="center",
+            )
             ax.set_xlabel("birth")
             ax.set_ylabel("death")
 
