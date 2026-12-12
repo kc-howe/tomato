@@ -198,17 +198,17 @@ class ToMAToVisualization:
     def plot_barcode(
         self,
         threshold: Optional[float] = None,
-        linewidth: float = 3.0,
+        linewidth: float = 1.5,
         ax=None,
     ) -> Optional[plt.Figure]:
         """
         Plot the persistence barcode for the fitted model.
 
         Each bar spans the function values between the birth and death of a
-        mode, so its length is the persistence of the mode. Bars are sorted with
-        the most persistent on top. Modes that never merge have no death; their
-        bars extend to the end of the function's range and are tipped with an
-        arrow.
+        mode, so its length is the persistence of the mode. Bars are sorted by
+        birth with the earliest on top, and by length where births are equal.
+        Modes that never merge have no death; their bars extend to the end of
+        the function's range and are tipped with an arrow.
 
         Parameters
         ----------
@@ -231,8 +231,8 @@ class ToMAToVisualization:
         gp = self.clf.graph_persistence_
         never_merges = np.array([cp not in gp.death for cp in gp.critical_points])
 
-        # Most persistent last, so that it is drawn on top
-        order = np.argsort(gp.persistences_, kind="stable")
+        birth = gp.f[gp.critical_points]
+        order = np.lexsort((gp.persistences_, birth if gp.ascending else -birth))
         never_merges = never_merges[order]
         persistent = (gp.persistences_[order] >= threshold) | never_merges
         bars = gp.diagram_[order]
@@ -242,15 +242,15 @@ class ToMAToVisualization:
         if ax is None:
             fig, ax = plt.subplots(1)
 
-        colors = np.where(persistent, "C1", "C0")
         segments = np.stack(
             [np.column_stack([bars[:, 0], y]), np.column_stack([bars[:, 1], y])],
             axis=1,
         )
-        ax.add_collection(
-            LineCollection(segments, colors=colors.tolist(), linewidths=linewidth)
-        )
-        # Ascending modes die at the low end of their bar, descending at the high
+        for mask, color in ((~persistent, "C0"), (persistent, "C1")):
+            ax.add_collection(
+                LineCollection(segments[mask], colors=color, linewidths=linewidth)
+            )
+
         ax.scatter(
             bars[never_merges, 0 if gp.ascending else 1],
             y[never_merges],
