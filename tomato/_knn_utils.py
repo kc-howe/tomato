@@ -2,15 +2,49 @@ from typing import Optional
 
 import numpy as np
 from numba import njit, prange
-from pynndescent import NNDescent
-from scipy.sparse import csr_matrix
-from scipy.spatial.ckdtree import cKDTree
+from scipy.sparse import csr_matrix, issparse
+from scipy.spatial import cKDTree
 from sklearn.neighbors import NearestNeighbors
 
-
-# Minimum index and search width for approximate out-of-sample queries. Recall
-# is poor when either is close to 1, even if only one neighbor is needed.
 MIN_APPROX_QUERY_WIDTH = 30
+MAX_COSINE_TREE_DIM = 15
+
+
+def _unit_rows(X):
+    """
+    Rows of X scaled to unit length, or None if X is sparse or any row cannot be
+    scaled (zero or non-finite length).
+    """
+    if issparse(X):
+        return None
+    X = np.asarray(X, dtype=np.float64)
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    if not np.all(np.isfinite(norms) & (norms > 0)):
+        return None
+    return X / norms
+
+
+def _cosine_kneighbors(X, query, k, n_jobs):
+    """
+    Exact cosine neighbors via Euclidean search on unit vectors, for which the
+    cosine distance is half the squared Euclidean distance.
+
+    Returns (distances, indices), or None if the rows cannot be normalized.
+    """
+    X_unit = _unit_rows(X)
+    query_unit = X_unit if query is X else _unit_rows(query)
+    if X_unit is None or query_unit is None:
+        return None
+
+    if X_unit.shape[1] <= MAX_COSINE_TREE_DIM:
+        dists, indices = cKDTree(X_unit).query(query_unit, k=k, workers=n_jobs)
+        return dists**2 / 2, indices
+
+    nn = NearestNeighbors(
+        n_neighbors=k, algorithm="brute", metric="sqeuclidean", n_jobs=n_jobs
+    ).fit(X_unit)
+    dists, indices = nn.kneighbors(query_unit)
+    return dists / 2, indices
 
 
 @njit(parallel=True, cache=True)
@@ -69,6 +103,10 @@ def build_knn_graph(
         return csr_matrix((query_data.shape[0], X.shape[0]), dtype=np.float64)
 
     if use_approximate_knn:
+
+        # Import pynndescent as-needed to reduce import time
+        from pynndescent import NNDescent
+
         # Heuristic parameters for NNDescent (from UMAP)
         n_trees = min(64, 5 + int(round((X.shape[0]) ** 0.5 / 20.0)))
         n_iters = max(5, int(round(np.log2(X.shape[0]))))
@@ -98,12 +136,18 @@ def build_knn_graph(
                 a[:, :n_neighbors] for a in nn.query(query_data, k=width)
             )
         graph = knn_to_csr(knn_dists, knn_indices, distance_weights, n_cols=X.shape[0])
+
     elif metric != "euclidean":
-        nn = NearestNeighbors(
-            n_neighbors=n_neighbors + 1, metric=metric, n_jobs=n_jobs
-        )
-        nn.fit(X)
-        knn_dists, knn_indices = nn.kneighbors(query_data)
+        neighbors = None
+        if metric == "cosine":
+            neighbors = _cosine_kneighbors(X, query_data, n_neighbors + 1, n_jobs)
+        if neighbors is None:
+            nn = NearestNeighbors(
+                n_neighbors=n_neighbors + 1, metric=metric, n_jobs=n_jobs
+            )
+            nn.fit(X)
+            neighbors = nn.kneighbors(query_data)
+        knn_dists, knn_indices = neighbors
         if query is None:
             graph = knn_to_csr(
                 knn_dists[:, 1:],
