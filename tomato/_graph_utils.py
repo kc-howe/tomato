@@ -1,4 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Optional
 
 import numpy as np
@@ -11,6 +10,8 @@ from scipy.spatial.distance import cdist
 
 from tomato._union_find import find, UnionFind
 from tomato.metric import SCIPY_METRIC_NAMES
+
+MIN_PARALLEL_QUERY_SIZE = 4096
 
 
 def first_entry_per_row(A, fill=-1):
@@ -55,7 +56,7 @@ def get_connected_components(indptr, indices, mask):
     return comp_id, comp
 
 
-@njit
+@njit(cache=True)
 def get_assignment_parents(parent, basin_assignment):
     """
     For each entry in `basin_assignment` return the root parent using
@@ -619,7 +620,8 @@ def merge_components_approximate(
 
 
 def _query_pair(
-    pair,
+    i,
+    j,
     groups,
     trees,
     pos,
@@ -628,10 +630,11 @@ def _query_pair(
     """
     Find the exact minimum Euclidean bridge between two components.
     """
-    k, i, j = pair
-
     nodes_i = groups[i]
     nodes_j = groups[j]
+
+    if min(len(nodes_i), len(nodes_j)) * pos.shape[1] < MIN_PARALLEL_QUERY_SIZE:
+        workers = 1
 
     if len(nodes_i) <= len(nodes_j):
         distances, indices = trees[j].query(
@@ -643,7 +646,6 @@ def _query_pair(
         idx = np.argmin(distances)
 
         return (
-            k,
             nodes_i[idx],
             nodes_j[indices[idx]],
             distances[idx],
@@ -658,7 +660,6 @@ def _query_pair(
     idx = np.argmin(distances)
 
     return (
-        k,
         nodes_i[indices[idx]],
         nodes_j[idx],
         distances[idx],
@@ -675,9 +676,8 @@ def merge_components(
     bridges and Kruskal's minimum spanning tree algorithm.
 
     Computes the minimum bridge between every pair of original
-    components exactly once.
-
-    Component-pair queries can be parallelized using threads.
+    components exactly once. Pairs are processed one at a time, and only
+    large queries are split over `workers` threads.
     """
     graph = graph.copy()
     n = graph.shape[0]
@@ -693,14 +693,12 @@ def merge_components(
     pos = np.asarray(pos, dtype=np.float64)
 
     if pos.ndim != 2 or pos.shape[0] != n:
-        raise ValueError(
-            "pos must have shape (graph.shape[0], n_dimensions)"
-        )
+        raise ValueError("pos must have shape (graph.shape[0], n_dimensions)")
 
     if not np.all(np.isfinite(pos)):
         raise ValueError("pos must contain only finite coordinates")
 
-    # Group points by original component.
+    # Group points by original component
     order = np.argsort(labels)
     counts = np.bincount(labels)
 
@@ -708,18 +706,12 @@ def merge_components(
     offsets[0] = 0
     np.cumsum(counts, out=offsets[1:])
 
-    groups = [
-        order[offsets[i]:offsets[i + 1]]
-        for i in range(n_components)
-    ]
+    groups = [order[offsets[i] : offsets[i + 1]] for i in range(n_components)]
 
-    # Build one KD-tree per original component.
-    trees = [
-        cKDTree(pos[nodes])
-        for nodes in groups
-    ]
+    # Build one KD-tree per original component
+    trees = [cKDTree(pos[nodes]) for nodes in groups]
 
-    # Precompute all unique component pairs.
+    # Precompute all unique component pairs
     pair_i, pair_j = np.triu_indices(
         n_components,
         k=1,
@@ -731,29 +723,11 @@ def merge_components(
     edge_v = np.empty(n_edges, dtype=np.intp)
     edge_dist = np.empty(n_edges, dtype=np.float64)
 
-    pairs = zip(
-        range(n_edges),
-        pair_i,
-        pair_j,
-    )
-
     # Compute all pairwise minimum bridges.
-    with ThreadPoolExecutor(
-        max_workers=None if workers == -1 else workers
-    ) as executor:
-        results = executor.map(
-            _query_pair,
-            pairs,
-            [groups] * n_edges,
-            [trees] * n_edges,
-            [pos] * n_edges,
-            [workers] * n_edges,
+    for k, (i, j) in enumerate(zip(pair_i, pair_j)):
+        edge_u[k], edge_v[k], edge_dist[k] = _query_pair(
+            i, j, groups, trees, pos, workers
         )
-
-        for k, u, v, distance in results:
-            edge_u[k] = u
-            edge_v[k] = v
-            edge_dist[k] = distance
 
     # Sort cached bridges by increasing distance.
     order = np.argsort(edge_dist)
@@ -786,27 +760,32 @@ def merge_components(
     if accepted != n_components - 1:
         raise RuntimeError("Unable to connect all components")
 
-    # Add all bridges in one sparse matrix construction.
     graph_coo = graph.tocoo()
 
     graph = coo_matrix(
         (
-            np.concatenate((
-                graph_coo.data,
-                bridge_w,
-                bridge_w,
-            )),
+            np.concatenate(
+                (
+                    graph_coo.data,
+                    bridge_w,
+                    bridge_w,
+                )
+            ),
             (
-                np.concatenate((
-                    graph_coo.row,
-                    bridge_u,
-                    bridge_v,
-                )),
-                np.concatenate((
-                    graph_coo.col,
-                    bridge_v,
-                    bridge_u,
-                )),
+                np.concatenate(
+                    (
+                        graph_coo.row,
+                        bridge_u,
+                        bridge_v,
+                    )
+                ),
+                np.concatenate(
+                    (
+                        graph_coo.col,
+                        bridge_v,
+                        bridge_u,
+                    )
+                ),
             ),
         ),
         shape=graph.shape,
@@ -815,7 +794,7 @@ def merge_components(
     return graph
 
 
-@njit
+@njit(cache=True)
 def _find_adjacent_cluster(
     comp_nodes,
     cluster_lookup,
