@@ -6,10 +6,10 @@ from functools import lru_cache
 from typing import Optional
 
 import numpy as np
-from scipy import stats
 
 MIN_NOISE_SPACINGS = 3
 N_NULL_SIMS = 1000
+MAX_NULL_SIZE = 2048
 DEFAULT_ALPHA = 0.2
 LOG_RATIO_TOL = 1e-8
 MIN_KEPT = MIN_NOISE_SPACINGS + 1
@@ -22,7 +22,6 @@ CLUSTER_SELECTION_METHODS = (
     "n_clusters",
 )
 
-# Methods that rank modes by log-ratio persistence
 LOG_RATIO_METHODS = ("profile_likelihood", "max_jump")
 
 
@@ -253,9 +252,11 @@ def null_gap_statistics(n: int) -> np.ndarray:
     Null distribution of the gap statistic for a sample of size n, obtained by
     running the full pipeline (profile split, then gap statistic) on pure
     exponential samples. Cached per n. The statistic is location- and
-    scale-free, so Exp(1) is sufficient.
+    scale-free, so Exp(1) is sufficient. Samples larger than MAX_NULL_SIZE use
+    the distribution for MAX_NULL_SIZE.
     """
-    return _null_gap_statistics_cached(int(n), N_NULL_SIMS, MIN_NOISE_SPACINGS)
+    n = min(int(n), MAX_NULL_SIZE)
+    return _null_gap_statistics_cached(n, N_NULL_SIMS, MIN_NOISE_SPACINGS)
 
 
 def gap_pvalue(x_sorted, q: int) -> float:
@@ -334,9 +335,7 @@ def threshold_by_max_jump(persistences, diagram) -> ThresholdResult:
     p, r = _finite_pairs(persistences, diagram)
 
     if len(r) < 3:
-        return ThresholdResult(
-            largest_raw_jump(p) if len(p) else 0.0, "raw_max_jump"
-        )
+        return ThresholdResult(largest_raw_jump(p) if len(p) else 0.0, "raw_max_jump")
 
     r_sorted, p_sorted = _gap_inputs(p, r)
 
