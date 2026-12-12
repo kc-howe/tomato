@@ -180,7 +180,7 @@ clf.fit(graph, X)
 
 ### Visualization
 
-The `ToMAToVisualization` class offers methods for visualizing cluster labels, the input graph and vertex function, graph gradients, the merge tree, and the persistence diagram. It is initialized using a fitted instance of the `ToMATo` clusterer:
+The `ToMAToVisualization` class offers methods for visualizing cluster labels, the input graph and vertex function, graph gradients, the merge tree, and the persistence diagram and barcode. It is initialized using a fitted instance of the `ToMATo` clusterer:
 
 ```python
 from tomato.visualization import ToMAToVisualization
@@ -188,7 +188,15 @@ from tomato.visualization import ToMAToVisualization
 # Assuming `clf` has already been fit on `X`
 viz = ToMAToVisualization(clf)
 viz.plot_labels()
+viz.plot_vertex_function()
 viz.plot_persistence_diagram()
+viz.plot_barcode()
+```
+
+Points are drawn at their data coordinates when the data is 2D. Otherwise, pass 2D coordinates to draw them at, such as a UMAP or PCA layout, or the locations of the regions for `GeoToMATo`:
+
+```python
+viz = ToMAToVisualization(clf, X=coordinates)
 ```
 
 <p align="center">
