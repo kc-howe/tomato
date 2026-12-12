@@ -1,3 +1,4 @@
+import warnings
 from typing import Optional
 
 import numpy as np
@@ -6,6 +7,7 @@ from scipy.sparse.csgraph import shortest_path
 
 from tomato.cluster_selection import (
     DEFAULT_ALPHA,
+    LOG_RATIO_METHODS,
     resolve_cluster_selection_method,
     threshold_by_max_jump,
     threshold_by_n_clusters,
@@ -43,6 +45,8 @@ class ToMAToCore:
             * "raw_max_jump": split at the largest gap in sorted raw persistence.
             * "persistence_threshold": use persistence_threshold directly.
             * "n_clusters": use the threshold that yields n_clusters clusters.
+        "profile_likelihood" and "max_jump" need strictly positive function
+        values, and fall back to "raw_max_jump" with a warning otherwise.
         An explicitly set method is used as given and the other parameters are not
         checked. If None (default), the method is inferred at fit time: n_clusters
         or persistence_threshold select the matching method (in that order of
@@ -51,8 +55,6 @@ class ToMAToCore:
     persistence_threshold : float or None
         Persistence threshold used directly. Required when
         cluster_selection_method is "persistence_threshold".
-    sig : float or None
-        Significance level used by profile-likelihood selection.
     n_clusters : int or None
         Number of clusters to maintain. Required when cluster_selection_method
         is "n_clusters".
@@ -78,11 +80,13 @@ class ToMAToCore:
         If True, prints logging output to console.
     """
 
+    # Advice appended to the message about merges lost at height 0
+    _LOST_MERGES_HINT = "Shift f by a constant so that no merge happens at 0."
+
     def __init__(
         self,
         cluster_selection_method: Optional[str] = None,
         persistence_threshold: Optional[float] = None,
-        sig: Optional[float] = None,
         n_clusters: Optional[int] = None,
         min_clusters: Optional[int] = None,
         max_clusters: Optional[int] = None,
@@ -94,7 +98,6 @@ class ToMAToCore:
         verbose: bool = False,
         n_jobs: int = -1,
     ) -> None:
-        self.sig = sig
         self.persistence_threshold = persistence_threshold
         if cluster_selection_method is not None:
             validate_cluster_selection_method(cluster_selection_method)
@@ -230,7 +233,12 @@ class ToMAToCore:
         return_critical_points: bool = False,
     ) -> np.ndarray:
         """
-        Generate cluster labels by cutting the merge tree at a persistence threshold.
+        Generate cluster labels by merging modes below a persistence threshold.
+
+        Follows Chazal et al. (2011): each mode below the threshold joins the
+        cluster it meets at its saddle. That cluster may differ from the mode's
+        survivor in the merge tree, which is the root of the full tree and
+        ignores any more persistent modes in between.
         """
         max_critical = (
             int(self.graph_persistence_.critical_points.max())
@@ -239,9 +247,9 @@ class ToMAToCore:
         )
         parent = np.arange(max_critical + 1, dtype=np.int64)
 
-        for dead, survivor, _, _ in self.graph_persistence_.merge_tree_:
+        for dead, neighbor in self.graph_persistence_.attachment.items():
             if self.graph_persistence_.persistence[dead] < persistence_threshold:
-                parent[dead] = survivor
+                parent[dead] = neighbor
 
         basin_assignment = self.graph_persistence_.basin_assignment.copy().astype(
             np.int64
@@ -316,9 +324,73 @@ class ToMAToCore:
 
         return new_labels
 
+    def _check_lost_merges(self, method):
+        """
+        Report neighboring modes that meet at exactly 0 and so cannot be merged.
+
+        Raises if method picks the threshold from log-ratio persistences, which
+        are undefined here. Otherwise warns, since labels can still be computed.
+        """
+        n_lost = self.graph_persistence_.n_lost_merges
+        if n_lost == 0:
+            return
+
+        message = (
+            f"{n_lost} pairs of neighboring modes meet at a function value of "
+            "exactly 0 and cannot be merged, which splits clusters that should be "
+            f"whole. {self._LOST_MERGES_HINT}"
+        )
+        if method in LOG_RATIO_METHODS:
+            raise ValueError(
+                f"Cannot select a threshold with '{method}': {message}"
+            )
+        warnings.warn(message)
+
+    def _warn_if_probabilities_unreliable(self):
+        """
+        Warn if f has values for which assignment probabilities are not meaningful.
+        """
+        f_min = self.f_.min()
+        if f_min < 0 or (f_min == 0 and not self.ascending):
+            needed = "non-negative" if self.ascending else "strictly positive"
+            warnings.warn(
+                f"Noise filtering is unreliable because assignment probabilities "
+                f"need {needed} function values (minimum is {f_min:.3g})."
+            )
+
+    def _warn_if_too_many_clusters(self, n_found, method, n_clusters, max_clusters):
+        """
+        Warn if more clusters were found than n_clusters or max_clusters allows.
+        """
+        limits = {"max_clusters": max_clusters}
+        if method == "n_clusters":
+            limits["n_clusters"] = n_clusters
+        exceeded = [
+            f"{name}={limit}"
+            for name, limit in limits.items()
+            if limit is not None and n_found > limit
+        ]
+        if not exceeded:
+            return
+
+        message = f"Found {n_found} clusters, more than {' and '.join(exceeded)}."
+
+        # Modes that never merge, one per connected component
+        n_components = self.all_modes_.shape[0] - len(
+            self.graph_persistence_.merge_tree_
+        )
+        if n_components > 1 and self.graph_persistence_.n_lost_merges == 0:
+            message += (
+                f" The graph has {n_components} components that cannot be merged. "
+                "Connect the graph to allow fewer clusters (for ToMATo without a "
+                "precomputed graph, set enforce_connected=True)."
+            )
+        if n_clusters is not None and n_clusters < 1 and method == "n_clusters":
+            message += " n_clusters must be at least 1."
+        warnings.warn(message)
+
     def _assign_labels(
         self,
-        sig,
         persistence_threshold,
         cluster_selection_method,
         n_clusters,
@@ -337,8 +409,9 @@ class ToMAToCore:
             cluster_selection_method,
             n_clusters=n_clusters,
             persistence_threshold=persistence_threshold,
-            sig=sig,
         )
+
+        self._check_lost_merges(method)
 
         if self.all_modes_.shape[0] == 1:
             threshold = np.inf
@@ -380,10 +453,15 @@ class ToMAToCore:
                     threshold, return_critical_points=True
                 )
 
+        self._warn_if_too_many_clusters(
+            len(critical_points), method, n_clusters, max_clusters
+        )
+
         probabilities = self.assignment_probabilities(labels)
 
         full_labels = labels
         if noise_threshold is not None:
+            self._warn_if_probabilities_unreliable()
             labels = full_labels.copy()
             labels[probabilities < noise_threshold] = -1
 
@@ -403,7 +481,6 @@ class ToMAToCore:
             method,
             threshold,
         ) = self._assign_labels(
-            sig=self.sig,
             persistence_threshold=self.persistence_threshold,
             cluster_selection_method=self.cluster_selection_method,
             n_clusters=self.n_clusters,
@@ -451,7 +528,6 @@ class ToMAToCore:
 
     def get_labels(
         self,
-        sig: Optional[float] = None,
         persistence_threshold: Optional[float] = None,
         cluster_selection_method: Optional[str] = None,
         filter_noise: Optional[bool] = None,
@@ -467,10 +543,10 @@ class ToMAToCore:
         value". With no arguments, returns the fit labels. With only
         filter_noise and/or noise_threshold, re-filters the fitted clustering
         (a threshold alone implies filter_noise=True). If any selection
-        parameter (sig, persistence_threshold, cluster_selection_method,
-        n_clusters, min_clusters, max_clusters) is given, selection is re-run; unset
+        parameter (persistence_threshold, cluster_selection_method, n_clusters,
+        min_clusters, max_clusters) is given, selection is re-run; unset
         parameters fall back to the constructor's values, except that the first
-        four replace the constructor's selection parameters as a group.
+        three replace the constructor's selection parameters as a group.
         """
         if getattr(self, "labels_", None) is None:
             raise ValueError("Must call fit() first")
@@ -489,7 +565,7 @@ class ToMAToCore:
             use_filter, threshold = self.filter_noise, self.noise_threshold
         noise = threshold if use_filter else None
 
-        selection = (sig, persistence_threshold, cluster_selection_method, n_clusters)
+        selection = (persistence_threshold, cluster_selection_method, n_clusters)
         selection_given = any(v is not None for v in selection)
 
         if not selection_given and min_clusters is None and max_clusters is None:
@@ -508,7 +584,6 @@ class ToMAToCore:
                 cluster_selection_method, persistence_threshold, n_clusters
             )
         else:
-            sig = self.sig
             persistence_threshold = self.persistence_threshold
             cluster_selection_method = self.cluster_selection_method
             n_clusters = self.n_clusters
@@ -522,7 +597,6 @@ class ToMAToCore:
         self._validate_cluster_bounds(resolved_min_clusters, resolved_max_clusters)
 
         labels, modes, *_ = self._assign_labels(
-            sig=sig,
             persistence_threshold=persistence_threshold,
             cluster_selection_method=cluster_selection_method,
             n_clusters=n_clusters,

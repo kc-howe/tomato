@@ -9,6 +9,7 @@ from tomato._graph_utils import (
     compute_stabilities,
     get_assignment_parents
 )
+from tomato._union_find import find
 
 
 class GraphPersistence:
@@ -94,7 +95,14 @@ class GraphPersistence:
     def _build_merge_tree(self):
         if self.verbose:
             print("[GraphPersistence] Building merge tree...")
-        saddle, mst, merge_tree, death, cluster_size_map = build_merge_tree(
+        (
+            saddle,
+            mst,
+            merge_tree,
+            death,
+            cluster_size_map,
+            attachment,
+        ) = build_merge_tree(
             self.critical_points,
             self.basin_assignment,
             self.f,
@@ -106,8 +114,31 @@ class GraphPersistence:
         self.merge_tree_ = merge_tree
         self.death = death
         self.cluster_size_map = cluster_size_map
+        self.attachment = attachment
         if self.verbose:
             print(f"[GraphPersistence] Merge tree built: {len(merge_tree)} merges")
+        return
+
+    def _count_lost_merges(self):
+        """
+        Count pairs of basins that should merge at height 0 but do not.
+
+        SciPy's minimum_spanning_tree treats a zero weight as a missing edge, so
+        merges at a height of exactly 0 are lost unless the two basins are
+        already joined at an earlier height.
+        """
+        zero_saddles = [pair for pair, h in self.saddles.items() if h == 0]
+        self.n_lost_merges = 0
+        if not zero_saddles:
+            return
+
+        parent = {int(cp): int(cp) for cp in self.critical_points}
+        for dead, survivor, h, _ in self.merge_tree_:
+            if (h > 0) == self.ascending:
+                parent[dead] = survivor
+        self.n_lost_merges = sum(
+            find(u, parent) != find(v, parent) for u, v in zero_saddles
+        )
         return
 
     def _compute_persistence(self):
@@ -147,6 +178,7 @@ class GraphPersistence:
         self._assign_critical_points()
         self._compute_saddles()
         self._build_merge_tree()
+        self._count_lost_merges()
         self._compute_persistence()
         if self.verbose:
             print(f"[GraphPersistence] Persistence analysis complete")

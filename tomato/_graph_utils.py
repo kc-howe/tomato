@@ -10,6 +10,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 from tomato._union_find import find, UnionFind
+from tomato.metric import SCIPY_METRIC_NAMES
 
 
 def first_entry_per_row(A, fill=-1):
@@ -233,6 +234,10 @@ def build_merge_tree(critical_points, basin_assignment, f, saddles, ascending=Tr
         Mapping of critical point to death value (saddle height)
     cluster_size_map : dict
         Final cluster sizes after all merges
+    attachment : dict
+        Mapping of each dead critical point to the basin it meets at its saddle.
+        Unlike the survivor, which is the root of the full merge tree, this is
+        the basin on the other side of the saddle edge.
     """
 
     saddle = _saddles_to_csr(saddles)
@@ -250,6 +255,7 @@ def build_merge_tree(critical_points, basin_assignment, f, saddles, ascending=Tr
 
     merge_tree = []
     death = dict()
+    attachment = dict()
 
     mst_coo = mst.tocoo()
     order = np.argsort(-mst_coo.data if ascending else mst_coo.data, kind="stable")
@@ -295,9 +301,10 @@ def build_merge_tree(critical_points, basin_assignment, f, saddles, ascending=Tr
 
         parent[dead] = survivor
         death[dead] = h
+        attachment[dead] = r2 if dead == r1_basin else r1
         merge_tree.append((dead, survivor, h, merged_size))
 
-    return saddle, mst, merge_tree, death, cluster_size_map
+    return saddle, mst, merge_tree, death, cluster_size_map, attachment
 
 
 def compute_persistence(f, death, critical_points, ascending=True):
@@ -331,9 +338,11 @@ def compute_persistence(f, death, critical_points, ascending=True):
 
     birth = f[critical_points]
 
+    # Modes that never merge die at the far end of the range of f
     if ascending:
+        default_death = f.min()
         death_vals = np.array(
-            [death.get(r, 0.0) for r in critical_points], dtype=np.float64
+            [death.get(r, default_death) for r in critical_points], dtype=np.float64
         )
         persistence_values = birth - death_vals
         persistence_values = np.maximum(persistence_values, 0.0)
@@ -540,7 +549,7 @@ def merge_components_approximate(
         of more hill-climb calls. Default is 5.
     metric : str
         Any distance metric accepted by `scipy.spatial.distance.cdist`
-        (e.g. "euclidean", "cosine", "minkowski").
+        (e.g. "euclidean", "cosine", "minkowski"), or "manhattan".
     random_state : int, optional
         Seed for the random number generator. Use for reproducibility.
 
@@ -549,6 +558,7 @@ def merge_components_approximate(
     csr_matrix
         Copy of the input graph with bridge edges added.
     """
+    metric = SCIPY_METRIC_NAMES.get(metric, metric)
     rng = np.random.default_rng(random_state)
     graph = graph.copy()
 
