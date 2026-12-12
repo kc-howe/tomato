@@ -66,8 +66,8 @@ class MergeTreeNode:
         Labels for the original points belonging to this node, looked up on
         access. None until MergeTree.set_labels is called.
     canonical_label : int
-        Label of the mode represented by this node, or -1 when the node
-        is not a mode or descendant of one.
+        The label shared by all non-noise points of this node, or -1 if they
+        have several labels or there are none.
     is_leaf : bool
 
     Notes
@@ -314,6 +314,8 @@ class MergeTree:
         ----------
         labels : array-like of shape (n_samples,)
             A label for every point in the dataset used to build the tree.
+            Noise points (-1) are ignored when choosing canonical labels.
+
         Returns
         -------
         MergeTree
@@ -329,19 +331,29 @@ class MergeTree:
                 f"for each dataset point ({n_samples})"
             )
 
-        for node in self.nodes.values():
-            node._point_labels = labels
-            node.canonical_label = -1
-
+        # Per node: its one non-noise label, -1 if it has several, None if it has
+        # none. All-noise nodes must not hide the label of the rest of a branch.
+        found = {}
+        basin_ids = set(self._basin_ids())
         for node in self.postorder():
-            if node.is_leaf:
-                leaf_labels = node.labels
-                if leaf_labels.size and (leaf_labels == leaf_labels[0]).all():
-                    node.canonical_label = leaf_labels[0]
-                continue
-            child_labels = [child.canonical_label for child in node.children]
-            if child_labels and all(label == child_labels[0] for label in child_labels):
-                node.canonical_label = child_labels[0]
+            if node.is_leaf or node.node_id in basin_ids:
+                values = labels[node.indices]
+                values = values[values != -1]
+                if not values.size:
+                    label = None
+                else:
+                    label = values[0] if (values == values[0]).all() else -1
+            else:
+                child_labels = {found[child.node_id] for child in node.children}
+                child_labels.discard(None)
+                if not child_labels:
+                    label = None
+                else:
+                    label = child_labels.pop() if len(child_labels) == 1 else -1
+
+            found[node.node_id] = label
+            node._point_labels = labels
+            node.canonical_label = -1 if label is None else label
         return self
 
     def _basin_ids(self):
