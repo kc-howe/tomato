@@ -55,21 +55,26 @@ def plot_network(
 class ToMAToVisualization:
     """
     Plotting helpers for a fitted ToMATo model.
+
+    Points are drawn at their data coordinates if the model was fit on 2D data,
+    and otherwise (including ToMAToCore, which is fit on a graph alone) at a
+    spectral embedding of the graph.
     """
 
     def __init__(self, clf: ToMAToCore) -> None:
         self.clf = clf
-        self.X = clf._raw_data
+        self.X = getattr(clf, "_raw_data", None)
 
-        if clf.drop_duplicates:
-            self.X = self.X[clf.duplicate_index_]
+        duplicate_index = getattr(clf, "duplicate_index_", None)
+        if duplicate_index is not None:
+            self.X = self.X[duplicate_index]
 
         return
 
     def _get_data_2d(self) -> np.ndarray:
         if hasattr(self, "_data_low_dim"):
             return self._data_low_dim
-        if self.X.shape[1] == 2:
+        if self.X is not None and self.X.shape[1] == 2:
             self._data_low_dim = self.X
             return self._data_low_dim
 
