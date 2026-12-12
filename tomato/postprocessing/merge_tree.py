@@ -14,7 +14,8 @@ def clf_to_tree(clf: ToMAToCore) -> "MergeTree":
     Parameters
     ----------
     clf : ToMAToCore
-        A fitted classifier exposing graph_persistence_ and labels_.
+        A fitted classifier exposing graph_persistence_ and labels_. If it was
+        fit with drop_duplicates=True, the tree covers the deduplicated points.
 
     Returns
     -------
@@ -22,7 +23,11 @@ def clf_to_tree(clf: ToMAToCore) -> "MergeTree":
         The merge tree with node labels set from clf.labels_.
     """
     tree = MergeTree(graph_persistence=clf.graph_persistence_)
-    return tree.set_labels(clf.labels_)
+    labels = clf.labels_
+    duplicate_index = getattr(clf, "duplicate_index_", None)
+    if duplicate_index is not None:
+        labels = labels[duplicate_index]
+    return tree.set_labels(labels)
 
 
 class MergeTreeNode:
@@ -45,18 +50,21 @@ class MergeTreeNode:
         value of the surviving critical point for this subtree).
     death : float or None
         Function value at which this component was absorbed into a
-        larger one. None for the root (it never dies).
+        larger one. None for the root, and for nodes that survive their
+        merge and live on as their parent.
     value : float or None
         Function value at which this specific merge occurred. None
         for leaves.
     indices : np.ndarray
-        Original point indices belonging to this node's subtree.
+        Original point indices belonging to this node's subtree. In a
+        MergeTree this is a read-only view of an array shared by all nodes.
     children : list[MergeTreeNode]
         Child nodes (empty for leaves).
     parent : MergeTreeNode or None
         Parent node (None for the root).
     labels : np.ndarray or None
-        Labels for the original points belonging to this node.
+        Labels for the original points belonging to this node, looked up on
+        access. None until MergeTree.set_labels is called.
     canonical_label : int
         Label of the mode represented by this node, or -1 when the node
         is not a mode or descendant of one.
@@ -79,7 +87,7 @@ class MergeTreeNode:
         "indices",
         "children",
         "parent",
-        "labels",
+        "_point_labels",
         "canonical_label",
         "is_leaf",
     )
@@ -92,7 +100,7 @@ class MergeTreeNode:
         self.indices = indices if indices is not None else np.array([], dtype=int)
         self.children = []
         self.parent = None
-        self.labels = None
+        self._point_labels = None
         self.canonical_label = -1
         self.is_leaf = True
 
@@ -104,11 +112,17 @@ class MergeTreeNode:
     @property
     def persistence(self):
         """
-        abs(death - birth), or None if this node has no death (i.e. root).
+        abs(death - birth), or None if this node has no death.
         """
         if self.birth is None or self.death is None:
             return None
         return abs(self.death - self.birth)
+
+    @property
+    def labels(self):
+        if self._point_labels is None:
+            return None
+        return self._point_labels[self.indices]
 
     @property
     def size(self):
@@ -155,13 +169,18 @@ class MergeTree:
         self._build()
 
     def _build(self):
-        for cp in self.gp.critical_points:
-            cp = int(cp)
-            leaf_indices = np.where(self.gp.basin_assignment == cp)[0]
+        # Group vertices by basin, in ascending order within each
+        critical_points = np.asarray(self.gp.critical_points)
+        order = np.argsort(self.gp.basin_assignment, kind="stable")
+        basins = self.gp.basin_assignment[order]
+        starts = np.searchsorted(basins, critical_points, side="left")
+        stops = np.searchsorted(basins, critical_points, side="right")
+
+        for cp, start, stop in zip(critical_points.tolist(), starts, stops):
             self.nodes[cp] = MergeTreeNode(
                 node_id=cp,
                 birth=float(self.gp.f[cp]),
-                indices=leaf_indices,
+                indices=order[start:stop],
             )
 
         if not self.nodes:
@@ -181,15 +200,14 @@ class MergeTree:
                 continue
 
             parent_birth = (
-                min(node_a.birth, node_b.birth)
+                max(node_a.birth, node_b.birth)
                 if self.gp.ascending
-                else max(node_a.birth, node_b.birth)
+                else min(node_a.birth, node_b.birth)
             )
             parent = MergeTreeNode(
                 node_id=next_internal_id,
                 birth=parent_birth,
                 value=merge_value,
-                indices=np.concatenate([node_a.indices, node_b.indices]),
             )
 
             node_a.death = merge_value
@@ -208,17 +226,43 @@ class MergeTree:
         if len(roots) == 1:
             self.root = roots[0]
         elif len(roots) > 1:
-            roots.sort(key=lambda node: node.indices.min())
-            dummy_root = MergeTreeNode(
-                node_id=next_internal_id,
-                indices=np.concatenate([node.indices for node in roots]),
+            roots.sort(
+                key=lambda root: min(
+                    node.indices[0] for node in self.preorder(root) if node.is_leaf
+                )
             )
+            dummy_root = MergeTreeNode(node_id=next_internal_id)
             for node in roots:
                 dummy_root.add_child(node)
             self.nodes[dummy_root.node_id] = dummy_root
             self.root = dummy_root
 
         del self._active
+        self._share_indices()
+
+    def _share_indices(self):
+        """
+        Give every node its point indices as a view of one shared array.
+
+        The points of any subtree are contiguous when leaves are laid out in
+        traversal order, so only the leaves need indices beforehand, and memory
+        stays linear however deep the tree is.
+        """
+        if self.root is None:
+            return
+
+        shared = np.concatenate([leaf.indices for leaf in self.get_leaves()])
+        shared.setflags(write=False)
+
+        spans = {}
+        stop = 0
+        for node in self.postorder():
+            if node.is_leaf:
+                start, stop = stop, stop + len(node.indices)
+            else:
+                start = spans[node.children[0].node_id]
+            spans[node.node_id] = start
+            node.indices = shared[start:stop]
 
     def _find_active_ancestor(self, node_id):
         """
@@ -254,20 +298,7 @@ class MergeTree:
         """
         Return all leaf nodes (original critical points/basins).
         """
-        if self.root is None:
-            return []
-
-        leaves = []
-
-        def _walk(node):
-            if node.is_leaf:
-                leaves.append(node)
-                return
-            for child in node.children:
-                _walk(child)
-
-        _walk(self.root)
-        return leaves
+        return [node for node in self.preorder() if node.is_leaf]
 
     def indices_at(self, node_id):
         """
@@ -299,48 +330,39 @@ class MergeTree:
             )
 
         for node in self.nodes.values():
-            node.labels = labels[node.indices]
+            node._point_labels = labels
             node.canonical_label = -1
 
         for node in self.postorder():
             if node.is_leaf:
-                if node.labels.size and np.all(node.labels == node.labels[0]):
-                    node.canonical_label = node.labels[0]
-                elif node.labels.size:
-                    node.canonical_label = -1
+                leaf_labels = node.labels
+                if leaf_labels.size and (leaf_labels == leaf_labels[0]).all():
+                    node.canonical_label = leaf_labels[0]
                 continue
             child_labels = [child.canonical_label for child in node.children]
             if child_labels and all(label == child_labels[0] for label in child_labels):
                 node.canonical_label = child_labels[0]
         return self
 
+    def _basin_ids(self):
+        """
+        Ids of the critical points present as nodes in this tree.
+        """
+        critical_points = (int(cp) for cp in self.gp.critical_points)
+        return [cp for cp in critical_points if cp in self.nodes]
+
     def _is_extended(self):
-        critical_set = {int(cp) for cp in self.gp.critical_points}
-
-        singleton_vertices = {
-            int(node.indices[0])
-            for node in self.nodes.values()
-            if len(node.indices) == 1
-            and node.death is None
-            and int(node.indices[0]) not in critical_set
-        }
-
-        represented_vertices = {
-            int(v)
-            for node in self.nodes.values()
-            for v in node.indices
-            if int(v) not in critical_set
-        }
-
-        return singleton_vertices == represented_vertices
+        """
+        Whether basins have singleton children (see extend_to_vertices).
+        """
+        return any(not self.nodes[basin].is_leaf for basin in self._basin_ids())
 
     def extend_to_vertices(self):
         """
         Extend this tree with a singleton leaf for every graph vertex.
 
-        For every vertex not already a critical point, a new leaf node is
-        inserted as a child of the basin leaf it is assigned to (via
-        gp.basin_assignment), with birth equal to that vertex's own
+        For every vertex other than the leaf's own critical point, a new leaf
+        node is inserted as a child of the leaf it belongs to, with birth equal to that vertex's own
         function value gp.f[v] and no death. If self already has
         labels set (via set_labels), the returned tree has labels set on
         every node, including the new singletons, so canonical_label and
@@ -350,8 +372,8 @@ class MergeTree:
         Returns
         -------
         MergeTree
-            A new tree with one additional leaf per non-critical-point
-            vertex. self is left unmodified.
+            A new tree with one additional leaf per vertex that is not a
+            leaf of this one. self is left unmodified.
         """
         if self._is_extended():
             return self
@@ -364,7 +386,9 @@ class MergeTree:
         extended.nodes = {}
         extended.root = None
 
-        next_id = max(self.nodes) + 1
+        # Singleton ids must not collide with vertex ids, since critical points
+        # removed by prune() are no longer in self.nodes
+        next_id = max(max(self.nodes), self.gp.f.shape[0] - 1) + 1
 
         copies = {}
         for node in self.postorder():
@@ -382,17 +406,15 @@ class MergeTree:
             if node is self.root:
                 extended.root = copy
 
-        critical_set = set(int(cp) for cp in self.gp.critical_points)
         for leaf in self.get_leaves():
             parent = copies[leaf.node_id]
-            for v in leaf.indices:
-                v = int(v)
-                if v in critical_set:
+            for i, v in enumerate(leaf.indices.tolist()):
+                if v == leaf.node_id:
                     continue
                 singleton = MergeTreeNode(
                     node_id=next_id,
                     birth=float(self.gp.f[v]),
-                    indices=np.array([v], dtype=int),
+                    indices=leaf.indices[i : i + 1],
                 )
                 next_id += 1
                 parent.add_child(singleton)
@@ -478,10 +500,7 @@ class MergeTree:
             if node.is_leaf:
                 continue
             if use_function_value:
-                y = node.value
-                if y is None:
-                    child_y = [node_y[child.node_id] for child in node.children]
-                    y = max(child_y) if self.gp.ascending else min(child_y)
+                y = self._node_f(node)
             else:
                 y = 1 + max(node_y[child.node_id] for child in node.children)
             node_y[node.node_id] = y
@@ -564,13 +583,10 @@ class MergeTree:
             The created figure, or None when an axes object was supplied.
         """
         coordinates = self.layout(use_function_value=use_function_value)
+        basin_ids = set(self._basin_ids())
 
         def _is_singleton(node):
-            return (
-                node.is_leaf
-                and node.size == 1
-                and node.node_id not in (int(cp) for cp in self.gp.critical_points)
-            )
+            return node.is_leaf and node.node_id not in basin_ids
 
         if show_singletons:
             nodes = [
@@ -660,12 +676,14 @@ class MergeTree:
         if start is None:
             return
 
-        def _walk(node):
-            for child in node.children:
-                yield from _walk(child)
-            yield node
-
-        yield from _walk(start)
+        # Reversed, this visits children left to right and before their parent
+        nodes = []
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            stack.extend(node.children)
+        yield from reversed(nodes)
 
     def bfs(self, start=None):
         """
@@ -697,116 +715,116 @@ class MergeTree:
 
     def prune_mapping(self, min_persistence):
         """
-        Return the ids of nodes that survive a persistence threshold cut:
-        every leaf whose own persistence (death - birth) is below
-        min_persistence is dropped in favor of its nearest surviving
-        ancestor, mirroring how ToMATo collapses low-persistence basins.
+        Map every basin to the mode it belongs to after a persistence cut.
+
+        Modes with persistence below min_persistence join the basin they meet
+        at their saddle, exactly as ToMATo does when assigning labels. As
+        there, persistence is weighted by cluster size if the model was fit
+        with use_stability=True.
 
         Returns
         -------
         dict[int, int]
-            Mapping from every leaf node id to the id of the surviving
-            (pruned) node it belongs to.
+            Mapping from every basin (critical point) id in the tree to the id
+            of its surviving mode.
         """
-        surviving = set()
-        for node in self.preorder():
-            if node is self.root:
-                surviving.add(node.node_id)
-                continue
-            if node.persistence is not None and node.persistence >= min_persistence:
-                surviving.add(node.node_id)
+        persistence = self.gp.persistence
+        attachment = self.gp.attachment
 
         mapping = {}
-        for leaf in self.get_leaves():
-            node = leaf
-            while node.node_id not in surviving and node.parent is not None:
-                node = node.parent
-            mapping[leaf.node_id] = node.node_id
+        for basin in self._basin_ids():
+            mode = basin
+            while mode in attachment and persistence[mode] < min_persistence:
+                mode = attachment[mode]
+            mapping[basin] = int(mode)
         return mapping
 
     def prune(self, min_persistence):
         """
-        Collapse low-persistence leaves and return the result as a new
+        Merge away low-persistence modes and return the result as a new
         MergeTree instance.
+
+        The leaves of the new tree are the surviving modes, each holding the
+        points of every basin merged into it. Its internal nodes are the merges
+        between them.
 
         Parameters
         ----------
         min_persistence : float
-            Leaves with persistence below this threshold are pruned.
+            Modes with persistence below this threshold are pruned.
 
         Returns
         -------
         MergeTree
-            A new tree containing only the surviving nodes. self is
-            left unmodified.
+            A new, unlabeled tree containing only the surviving nodes. self is
+            left unmodified. If self has been extended to vertices, so is the
+            new tree.
         """
-        mapping = self.prune_mapping(min_persistence)
-        surviving_ids = set(mapping.values())
+        members = {}
+        for basin, mode in self.prune_mapping(min_persistence).items():
+            members.setdefault(mode, []).append(self.nodes[basin].indices)
 
         pruned = MergeTree.__new__(MergeTree)
         pruned.gp = self.gp
         pruned.nodes = {}
         pruned.root = None
 
+        basin_ids = set(self._basin_ids())
+        survivors = {}  # node id -> pruned node standing in for its subtree
         for node in self.postorder():
-            if node.node_id not in surviving_ids:
-                continue
-
-            surviving_children = [
-                pruned.nodes[child.node_id]
-                for child in node.children
-                if child.node_id in surviving_ids
-            ]
-
-            if not surviving_children:
-                collapsed_indices = (
-                    np.concatenate(
-                        [
-                            self.nodes[leaf_id].indices
-                            for leaf_id, survivor_id in mapping.items()
-                            if survivor_id == node.node_id
-                        ]
-                    )
-                    if any(
-                        survivor_id == node.node_id for survivor_id in mapping.values()
-                    )
-                    else node.indices
-                )
+            if node.node_id in basin_ids:
+                if node.node_id not in members:
+                    continue
                 new_node = MergeTreeNode(
                     node_id=node.node_id,
                     birth=node.birth,
                     death=node.death,
-                    indices=collapsed_indices,
+                    indices=np.concatenate(members[node.node_id]),
                 )
             else:
+                children = [
+                    survivors[child.node_id]
+                    for child in node.children
+                    if child.node_id in survivors
+                ]
+                if not children:
+                    continue
+                if len(children) == 1:
+                    # The merge is gone, so its one surviving child replaces it
+                    survivors[node.node_id] = children[0]
+                    if node.death is not None:
+                        children[0].death = node.death
+                    continue
                 new_node = MergeTreeNode(
                     node_id=node.node_id,
                     birth=node.birth,
                     death=node.death,
                     value=node.value,
-                    indices=np.concatenate(
-                        [child.indices for child in surviving_children]
-                    ),
                 )
-                for child in surviving_children:
+                for child in children:
                     new_node.add_child(child)
 
+            survivors[node.node_id] = new_node
             pruned.nodes[new_node.node_id] = new_node
-            if node is self.root:
-                pruned.root = new_node
 
-        return pruned
+        if self.root is not None:
+            pruned.root = survivors[self.root.node_id]
+            pruned._share_indices()
+
+        return pruned.extend_to_vertices() if self._is_extended() else pruned
 
     def _node_f(self, node):
         """
         The function value associated with a node, for edge-weighting.
         """
-        if node.is_leaf:
-            return node.birth
         if node.value is not None:
             return node.value
+        if node.birth is not None:
+            return node.birth
+        # Dummy root joining disconnected components: level with the component
+        # root closest to it, so that no edge points away from the root
         child_f = [self._node_f(child) for child in node.children]
-        return max(child_f) if self.gp.ascending else min(child_f)
+        return min(child_f) if self.gp.ascending else max(child_f)
 
     def _edge_weight(self, u, v, weighted):
         """
