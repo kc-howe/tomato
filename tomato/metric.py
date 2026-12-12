@@ -26,6 +26,10 @@ METRIC_ALIASES = {
 }
 
 
+# Standardized names that scipy.spatial.distance spells differently
+SCIPY_METRIC_NAMES = {"manhattan": "cityblock"}
+
+
 def check_metric(metric: str) -> str:
     """
     Validate and standardize the metric name.
