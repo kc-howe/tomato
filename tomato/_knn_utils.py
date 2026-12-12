@@ -8,6 +8,11 @@ from scipy.spatial.ckdtree import cKDTree
 from sklearn.neighbors import NearestNeighbors
 
 
+# Minimum index and search width for approximate out-of-sample queries. Recall
+# is poor when either is close to 1, even if only one neighbor is needed.
+MIN_APPROX_QUERY_WIDTH = 30
+
+
 @njit(parallel=True, cache=True)
 def _sort_rows(indices, data, indptr):
     for i in prange(indptr.shape[0] - 1):
@@ -68,9 +73,15 @@ def build_knn_graph(
         n_trees = min(64, 5 + int(round((X.shape[0]) ** 0.5 / 20.0)))
         n_iters = max(5, int(round(np.log2(X.shape[0]))))
 
+        if query is None:
+            # Each point is returned as its own first neighbor
+            width = n_neighbors + 1
+        else:
+            width = min(max(n_neighbors, MIN_APPROX_QUERY_WIDTH), X.shape[0] - 1)
+
         nn = NNDescent(
             X,
-            n_neighbors=n_neighbors,
+            n_neighbors=width,
             metric=metric,
             n_trees=n_trees,
             n_iters=n_iters,
@@ -81,10 +92,11 @@ def build_knn_graph(
             random_state=random_state,
         )
         if query is None:
-            knn_indices = nn.neighbor_graph[0]
-            knn_dists = nn.neighbor_graph[1]
+            knn_indices, knn_dists = (a[:, 1:] for a in nn.neighbor_graph)
         else:
-            knn_indices, knn_dists = nn.query(query_data)
+            knn_indices, knn_dists = (
+                a[:, :n_neighbors] for a in nn.query(query_data, k=width)
+            )
         graph = knn_to_csr(knn_dists, knn_indices, distance_weights, n_cols=X.shape[0])
     elif metric != "euclidean":
         nn = NearestNeighbors(
