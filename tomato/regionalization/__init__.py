@@ -6,7 +6,7 @@ def _run_compilation_test():
     from scipy.sparse import csr_matrix
     from tomato._graph_utils import merge_disconnected_components
 
-    X = np.random.random((50, 2))
+    X = np.random.default_rng(0).random((50, 2))
     graph = csr_matrix(np.eye(50, k=-1) + np.eye(50, k=0) + np.eye(50, k=1))
 
     GeoToMATo().fit(graph, X)
