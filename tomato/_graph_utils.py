@@ -2,7 +2,7 @@ from typing import Dict, Optional
 
 import numpy as np
 import scipy.sparse as sp
-from numba import njit
+from numba import njit, prange
 from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.csgraph import minimum_spanning_tree, connected_components
 from scipy.spatial import cKDTree
@@ -81,94 +81,100 @@ def get_assignment_parents(parent, basin_assignment):
     return out
 
 
-def _best_edge_per_row(A, mask, key, ascending):
+@njit(parallel=True, cache=True)
+def _best_edges(indptr, indices, f_row, f_col, key, key_per_edge, ascending):
     """
-    A    : CSR matrix.
-    mask : bool per stored edge (which edges are candidates).
-    key  : per-edge value to maximise (ascending) or minimise (descending).
-    Keeps, per row, the FIRST candidate edge with the extreme key
-    (same tie-break as groupby().idxmax/idxmin on CSR-ordered COO).
+    Position of the best uphill (ascending) or downhill edge of each CSR row,
+    or -1 if there is none. The best edge has the most extreme key, and the
+    first such edge wins ties. `key` is indexed by edge if key_per_edge is True,
+    otherwise by column.
     """
-    indptr, indices, data = A.indptr, A.indices, A.data
-    n = A.shape[0]
-
-    e = np.flatnonzero(mask)
-    if e.size == 0:
-        return csr_matrix(A.shape, dtype=data.dtype)
-
-    rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr))[e]
-    k = key[e]
-
-    starts = np.flatnonzero(np.r_[True, rows[1:] != rows[:-1]])
-    seg_len = np.diff(np.r_[starts, k.size])
-    reducer = np.maximum if ascending else np.minimum
-    is_best = k == np.repeat(reducer.reduceat(k, starts), seg_len)
-
-    pos = np.flatnonzero(is_best)
-    seg_of = np.repeat(np.arange(starts.size), seg_len)[pos]
-    first = pos[np.r_[True, seg_of[1:] != seg_of[:-1]]]
-
-    best_e, best_rows = e[first], rows[first]
-    out_indptr = np.zeros(n + 1, dtype=indptr.dtype)
-    np.cumsum(np.bincount(best_rows, minlength=n), out=out_indptr[1:])
-    return csr_matrix((data[best_e], indices[best_e], out_indptr), shape=A.shape)
-
-
-def compute_gradients(adjacency, f, ascending=True, use_edge_gradients=False):
-    A = adjacency.tocsr()
-    f_col = f[A.indices]
-    f_row = np.repeat(f, np.diff(A.indptr))
-    mask = (f_col > f_row) if ascending else (f_col < f_row)
-    del f_row
-    key = A.data if use_edge_gradients else f_col
-    return _best_edge_per_row(A, mask, key, ascending)
+    n = indptr.shape[0] - 1
+    best = np.empty(n, dtype=np.int64)
+    for i in prange(n):
+        best_p = -1
+        for p in range(indptr[i], indptr[i + 1]):
+            j = indices[p]
+            if (f_col[j] > f_row[i]) if ascending else (f_col[j] < f_row[i]):
+                k = key[p] if key_per_edge else key[j]
+                if best_p < 0:
+                    best_p, best_k = p, k
+                elif (k > best_k) if ascending else (k < best_k):
+                    best_p, best_k = p, k
+        best[i] = best_p
+    return best
 
 
 def compute_incidence_gradients(
     adjacency, f_train, f_test, ascending=True, use_edge_gradients=False
 ):
+    """
+    Keep only the steepest edge of each row of `adjacency`, from test points
+    (rows) to training points (columns). Rows that are local modes are empty.
+    """
     A = adjacency.tocsr()
-    f_col = f_train[A.indices]
-    f_row = np.repeat(f_test, np.diff(A.indptr))
-    mask = (f_col > f_row) if ascending else (f_col < f_row)
-    del f_row
-    key = A.data if use_edge_gradients else f_col
-    return _best_edge_per_row(A, mask, key, ascending)
+    key = A.data if use_edge_gradients else f_train
+    best = _best_edges(
+        A.indptr, A.indices, f_test, f_train, key, use_edge_gradients, ascending
+    )
+
+    has_edge = best >= 0
+    edges = best[has_edge]
+    indptr = np.zeros(A.shape[0] + 1, dtype=A.indptr.dtype)
+    np.cumsum(has_edge, out=indptr[1:])
+    return csr_matrix((A.data[edges], A.indices[edges], indptr), shape=A.shape)
+
+
+def compute_gradients(adjacency, f, ascending=True, use_edge_gradients=False):
+    """
+    Keep only the steepest edge of each vertex. Rows of local modes are empty.
+    """
+    return compute_incidence_gradients(adjacency, f, f, ascending, use_edge_gradients)
+
+
+@njit(cache=True)
+def _basin_pair_saddles(indptr, indices, f, basins, n_ids, ascending):
+    """
+    Saddle height of every pair of adjacent basins, as sorted keys
+    lower_id * n_ids + higher_id and their heights.
+    """
+    heights = dict()
+    for i in range(indptr.shape[0] - 1):
+        u = basins[i]
+        for p in range(indptr[i], indptr[i + 1]):
+            j = indices[p]
+            v = basins[j]
+            if u == v:
+                continue
+            key = min(u, v) * n_ids + max(u, v)
+            h = min(f[i], f[j]) if ascending else max(f[i], f[j])
+            if key not in heights:
+                heights[key] = h
+            elif (h > heights[key]) if ascending else (h < heights[key]):
+                heights[key] = h
+
+    keys = np.empty(len(heights), dtype=np.int64)
+    values = np.empty(len(heights), dtype=f.dtype)
+    for t, (key, h) in enumerate(heights.items()):
+        keys[t] = key
+        values[t] = h
+    order = np.argsort(keys)
+    return keys[order], values[order]
 
 
 def compute_saddles(adjacency, f, basin_assignment, ascending=True):
+    """
+    Map each pair of adjacent basins (lower id, higher id) to the function value
+    at which they meet.
+    """
     A = adjacency.tocsr()
-    n = A.shape[0]
-    indptr, cols = A.indptr, A.indices
-    counts = np.diff(indptr)
-
-    ba = np.asarray(basin_assignment)
-    B = int(ba.max()) + 1
-    ba32 = ba.astype(np.int32 if B < 2**31 else np.int64, copy=False)
-
-    ru = np.repeat(ba32, counts)
-    rv = ba32[cols]
-    e = np.flatnonzero(ru != rv)
-    if e.size == 0:
-        return {}
-
-    ru, rv, cols_m = ru[e], rv[e], cols[e]
-    rows_m = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr))[e]
-    f_u, f_v = f[rows_m], f[cols_m]
-    h = np.minimum(f_u, f_v) if ascending else np.maximum(f_u, f_v)
-
-    lo = np.minimum(ru, rv).astype(np.int64)
-    hi = np.maximum(ru, rv).astype(np.int64)
-    key = lo * B + hi
-
-    order = np.argsort(key, kind="stable")
-    ks, hs = key[order], h[order]
-    starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]])
-    reducer = np.maximum if ascending else np.minimum
-    vals = reducer.reduceat(hs, starts)
-    uk = ks[starts]
-
-    return dict(zip(zip((uk // B).tolist(), (uk % B).tolist()), vals.tolist()))
+    basins = np.asarray(basin_assignment, dtype=np.int64)
+    n_ids = int(basins.max()) + 1
+    keys, heights = _basin_pair_saddles(
+        A.indptr, A.indices, f, basins, n_ids, ascending
+    )
+    pairs = zip((keys // n_ids).tolist(), (keys % n_ids).tolist())
+    return dict(zip(pairs, heights.tolist()))
 
 
 def _saddles_to_csr(saddles) -> csr_matrix:
