@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pytomato"
-version = "0.8.3"
+version = "0.8.4"
 description = "Topological Mode Analysis Tool for fast, persistent, density-based clustering."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 
 dependencies = [
     "numba>=0.53",
@@ -27,3 +27,4 @@ Homepage = "https://github.com/kc-howe/tomato"
 include-package-data = true
 
 [tool.setuptools.packages.find]
+include = ["tomato*"]
