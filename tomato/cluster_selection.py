@@ -6,6 +6,7 @@ from functools import lru_cache
 from typing import Optional
 
 import numpy as np
+from numba import njit
 
 MIN_NOISE_SPACINGS = 3
 N_NULL_SIMS = 1000
@@ -184,6 +185,62 @@ def gap_statistic(x_sorted, q: int) -> float:
     return _gap_from_normalized(_normalized_spacings(x), len(x), q)
 
 
+@njit(cache=True)
+def _noise_window_medians(normalized, order, min_spacings):
+    """
+    Median of the noise window used by _gap_from_normalized, for every split q
+    (NaN if the window is too short). `order` is the argsort of `normalized`.
+
+    Consecutive windows differ by at most two values, so the window is kept in a
+    Fenwick tree over ranks, which makes the total cost O(n log n).
+    """
+    size = normalized.shape[0]
+    n = size + 1
+    medians = np.full(n, np.nan)
+
+    rank = np.empty(size, dtype=np.int64)
+    for r in range(size):
+        rank[order[r]] = r + 1
+
+    tree = np.zeros(size + 1, dtype=np.int64)
+    top_step = 1
+    while top_step * 2 <= size:
+        top_step *= 2
+
+    start = stop = size
+    for q in range(2, n):
+        new_start = n - q
+        new_stop = min(new_start + max(min_spacings, q // 2), size)
+        while start > new_start:
+            start -= 1
+            i = rank[start]
+            while i <= size:
+                tree[i] += 1
+                i += i & -i
+        while stop > new_stop:
+            stop -= 1
+            i = rank[stop]
+            while i <= size:
+                tree[i] -= 1
+                i += i & -i
+
+        count = stop - start
+        if count < min_spacings:
+            continue
+
+        middle = 0.0
+        for target in ((count + 1) // 2, count // 2 + 1):
+            position, step = 0, top_step
+            while step > 0:
+                if position + step <= size and tree[position + step] < target:
+                    position += step
+                    target -= tree[position]
+                step //= 2
+            middle += normalized[order[position]]
+        medians[q] = middle / 2
+    return medians
+
+
 def gap_statistics(x_sorted) -> np.ndarray:
     """
     Gap statistic for every candidate split. Entry q is the statistic for the
@@ -196,8 +253,12 @@ def gap_statistics(x_sorted) -> np.ndarray:
         return out
 
     normalized = _normalized_spacings(x)
-    for q in range(2, n):
-        out[q] = _gap_from_normalized(normalized, n, q)
+    medians = _noise_window_medians(
+        normalized, np.argsort(normalized), MIN_NOISE_SPACINGS
+    )
+    scale = medians / np.log(2)
+    q = np.flatnonzero(scale > 1e-12)
+    out[q] = normalized[n - q - 1] / scale[q]
     return out
 
 
