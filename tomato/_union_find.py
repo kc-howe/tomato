@@ -1,7 +1,9 @@
+from typing import Union
+
 import numpy as np
 
 
-def find(r: int, parent: dict = None | np.ndarray) -> int:
+def find(r: int, parent: Union[dict, np.ndarray]) -> int:
     while parent[r] != r:
         parent[r] = parent[parent[r]]
         r = parent[r]
